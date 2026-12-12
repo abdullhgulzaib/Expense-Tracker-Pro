@@ -119,6 +119,15 @@ app.get(['/health', '/api/health'], (req, res) => {
   res.json({ status: 'Backend is running' });
 });
 
+app.get(['/warmup', '/api/warmup'], async (req, res) => {
+  try {
+    await connectToDatabase();
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(503).json({ ok: false });
+  }
+});
+
 // Wait for MongoDB before handling database-backed requests.
 app.use(['/auth', '/api/auth', '/expenses', '/api/expenses', '/analytics', '/api/analytics', '/splitvault', '/api/splitvault', '/notifications', '/api/notifications'], async (req, res, next) => {
   try {
