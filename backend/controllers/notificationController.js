@@ -1,4 +1,4 @@
-import { Notification } from '../models.js';
+import { Notification, User } from '../models.js';
 
 /**
  * @desc Create a new notification
@@ -96,6 +96,82 @@ export const clearAllNotifications = async (req, res) => {
     await Notification.deleteMany({ userId: req.user._id });
     res.json({ message: 'All notifications cleared' });
   } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+};
+
+/**
+ * @desc Register an FCM device token for the current user
+ * @route POST /api/notifications/device-token
+ */
+export const registerDeviceToken = async (req, res) => {
+  try {
+    const token = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+    if (!token) {
+      return res.status(400).json({ error: 'Device token is required' });
+    }
+
+    // Ensure this device token is not attached to another user account on the same phone
+    await User.updateMany(
+      { _id: { $ne: req.user._id }, fcmTokens: token },
+      { $pull: { fcmTokens: token } }
+    );
+
+    await User.updateOne(
+      { _id: req.user._id },
+      { $addToSet: { fcmTokens: token } }
+    );
+
+    res.json({ ok: true });
+  } catch (error) {
+    console.error('registerDeviceToken error:', error);
+    res.status(500).json({ error: error.message });
+  }
+};
+
+/**
+ * @desc Unregister an FCM device token for the current user (e.g. on logout or opt-out)
+ * @route DELETE /api/notifications/device-token
+ */
+export const unregisterDeviceToken = async (req, res) => {
+  try {
+    const raw = req.body?.token ?? req.query?.token;
+    const token = typeof raw === 'string' ? raw.trim() : '';
+    if (!token) {
+      return res.status(400).json({ error: 'Device token is required' });
+    }
+
+    await User.updateOne(
+      { _id: req.user._id },
+      { $pull: { fcmTokens: token } }
+    );
+
+    res.json({ ok: true });
+  } catch (error) {
+    console.error('unregisterDeviceToken error:', error);
+    res.status(500).json({ error: error.message });
+  }
+};
+
+/**
+ * @desc Update push notification preference for the current user
+ * @route PUT /api/notifications/preferences
+ */
+export const updateNotificationPreferences = async (req, res) => {
+  try {
+    const { pushEnabled } = req.body;
+    if (typeof pushEnabled !== 'boolean') {
+      return res.status(400).json({ error: 'pushEnabled boolean is required' });
+    }
+
+    await User.updateOne(
+      { _id: req.user._id },
+      { $set: { pushNotificationsEnabled: pushEnabled } }
+    );
+
+    res.json({ pushEnabled });
+  } catch (error) {
+    console.error('updateNotificationPreferences error:', error);
     res.status(500).json({ error: error.message });
   }
 };

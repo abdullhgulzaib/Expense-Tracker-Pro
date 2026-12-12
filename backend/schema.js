@@ -50,6 +50,14 @@ const UserSchema = new mongoose.Schema(
       bankName: { type: String, default: "", trim: true },
       accountNumber: { type: String, default: "", trim: true },
     },
+    fcmTokens: {
+      type: [String],
+      default: [],
+    },
+    pushNotificationsEnabled: {
+      type: Boolean,
+      default: true,
+    },
   },
   { timestamps: true }
 );

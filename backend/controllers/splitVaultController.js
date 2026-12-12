@@ -2,6 +2,7 @@ import mongoose from 'mongoose';
 import crypto from 'crypto';
 import { Group, SplitExpense, Expense, User, Notification, Settlement } from '../models.js';
 import { ALL_EXPENSE_CATEGORIES, ALL_PAYMENT_METHODS } from '../schema.js';
+import { notifyUser } from '../utils/pushService.js';
 
 // Helper to generate a secure, 8-character cryptographic alphanumeric invite code (e.g. 8F3B9A1C)
 const generateInviteCode = () => {
@@ -111,10 +112,12 @@ export const computePairwiseNetSettlements = (
           (s) => s.fromUser?.toString() === u1 && s.toUser?.toString() === u2 && s.status === 'UnderReview'
         );
         const recipientProfile = userProfiles.get(u2) || {};
+        const debtorProfile = userProfiles.get(u1) || {};
 
         netSettlements.push({
           fromUserId: u1,
           fromUser: userNameMap.get(u1) || 'Roommate',
+          fromUserPhone: debtorProfile.phone || '',
           toUserId: u2,
           toUser: userNameMap.get(u2) || 'Roommate',
           amount: Math.round(net * 100) / 100,
@@ -137,10 +140,12 @@ export const computePairwiseNetSettlements = (
           (s) => s.fromUser?.toString() === u2 && s.toUser?.toString() === u1 && s.status === 'UnderReview'
         );
         const recipientProfile = userProfiles.get(u1) || {};
+        const debtorProfile = userProfiles.get(u2) || {};
 
         netSettlements.push({
           fromUserId: u2,
           fromUser: userNameMap.get(u2) || 'Roommate',
+          fromUserPhone: debtorProfile.phone || '',
           toUserId: u1,
           toUser: userNameMap.get(u1) || 'Roommate',
           amount: Math.round(Math.abs(net) * 100) / 100,
@@ -605,13 +610,14 @@ export const addMemberToGroup = async (req, res) => {
     await group.save();
 
     // Notify added user
-    await Notification.create({
+    await notifyUser({
       userId: existingUser._id,
       title: 'Added to Group',
       message: `${req.user.name} added you to "${group.name}".`,
       type: 'info',
       metadata: { groupId: group._id },
-    }).catch((e) => console.error('Notification error:', e.message));
+      push: true,
+    });
 
     res.json({ message: `${existingUser.name} linked to group successfully!`, group });
   } catch (error) {
@@ -804,13 +810,14 @@ export const createSplitExpense = async (req, res) => {
     // Notify all debtor participants
     for (const split of splits) {
       if (split.user && split.user.toString() !== req.user._id.toString()) {
-        await Notification.create({
+        await notifyUser({
           userId: split.user,
           title: 'New Split Expense Added',
           message: `${req.user.name} added you to "${expense.title}" (${expense.groupName || 'Direct Split'}). Your share: Rs ${split.amount}.`,
           type: 'info',
           metadata: { expenseId: expense._id, splitExpenseId: expense._id, groupId: expense.groupId || null, amount: split.amount },
-        }).catch((e) => console.error('Notification error:', e.message));
+          push: true,
+        });
       }
     }
 
@@ -899,13 +906,14 @@ export const submitPaymentProof = async (req, res) => {
     await expense.save();
 
     // Create persistent notification for the payer
-    await Notification.create({
+    await notifyUser({
       userId: expense.paidBy,
       title: 'Payment Proof Submitted',
       message: `${req.user.name} submitted payment proof of Rs ${split.amount} for "${expense.title}". Please verify to settle balance.`,
       type: 'info',
       metadata: { expenseId: expense._id, splitExpenseId: expense._id, groupId: expense.groupId || null, splitUserId, amount: split.amount },
-    }).catch((e) => console.error('Notification error:', e.message));
+      push: true,
+    });
 
     // Also notify debtor for their persistent record
     await Notification.create({
@@ -1014,13 +1022,14 @@ export const verifyPaymentProof = async (req, res) => {
       }
 
       // Notify debtor of approval
-      await Notification.create({
+      await notifyUser({
         userId: split.user,
         title: 'Payment Proof Verified',
         message: `Your payment of Rs ${split.amount} for "${expense.title}" was verified and approved by ${req.user.name}. Balance settled.`,
         type: 'success',
         metadata: { expenseId: expense._id, splitExpenseId: expense._id, groupId: expense.groupId || null, amount: split.amount },
-      }).catch((e) => console.error('Notification error:', e.message));
+        push: true,
+      });
 
       // Also notify payer for their persistent record
       await Notification.create({
@@ -1045,13 +1054,14 @@ export const verifyPaymentProof = async (req, res) => {
       await expense.save();
 
       // Notify debtor of rejection WITH payer's reason
-      await Notification.create({
+      await notifyUser({
         userId: split.user,
         title: 'Payment Proof Rejected',
         message: `Your payment proof of Rs ${split.amount} for "${expense.title}" was rejected by ${req.user.name}. Reason: "${reason || 'Proof could not be verified'}". Please re-submit valid proof.`,
         type: 'danger',
         metadata: { expenseId: expense._id, splitExpenseId: expense._id, groupId: expense.groupId || null, amount: split.amount, reason },
-      }).catch((e) => console.error('Notification error:', e.message));
+        push: true,
+      });
 
       return res.json({
         message: 'Payment proof rejected. Roommate has been notified to re-submit.',
@@ -1065,13 +1075,14 @@ export const verifyPaymentProof = async (req, res) => {
       await expense.save();
 
       // Notify debtor
-      await Notification.create({
+      await notifyUser({
         userId: split.user,
         title: 'Information Requested',
         message: `${req.user.name} requested updated details for "${expense.title}": "${reason}".`,
         type: 'warning',
         metadata: { expenseId: expense._id, splitExpenseId: expense._id, groupId: expense.groupId || null, amount: split.amount, reason },
-      }).catch((e) => console.error('Notification error:', e.message));
+        push: true,
+      });
 
       return res.json({
         message: 'Information requested from roommate.',
@@ -1315,24 +1326,7 @@ export const createSettlement = async (req, res) => {
       });
     });
 
-    // Mark forward splits UnderReview with proof; leave reverse splits unchanged
-    const touchedExpensesMap = new Map();
-    for (const item of forwardSplits) {
-      item.split.status = 'UnderReview';
-      if (!item.split.proof) item.split.proof = {};
-      item.split.proof.method = method;
-      item.split.proof.transactionId = transactionId;
-      item.split.proof.imageUrl = imageUrl;
-      item.split.proof.senderNote = senderNote;
-      item.split.proof.paymentDate = paymentDate || new Date().toLocaleString();
-      item.split.proof.submittedAt = new Date();
-      touchedExpensesMap.set(item.expense._id.toString(), item.expense);
-    }
-
-    for (const exp of touchedExpensesMap.values()) {
-      await exp.save();
-    }
-
+    // 1. Create Settlement first with proof (imageUrl stored only on Settlement)
     const settlement = await Settlement.create({
       fromUser: req.user._id,
       fromUserName: req.user.name,
@@ -1353,8 +1347,25 @@ export const createSettlement = async (req, res) => {
       status: 'UnderReview',
     });
 
+    // 2. Mark forward splits UnderReview with proof (without imageUrl on individual splits); leave reverse splits unchanged
+    const touchedExpensesMap = new Map();
+    for (const item of forwardSplits) {
+      item.split.status = 'UnderReview';
+      if (!item.split.proof) item.split.proof = {};
+      item.split.proof.method = method;
+      item.split.proof.transactionId = transactionId;
+      item.split.proof.senderNote = senderNote;
+      item.split.proof.paymentDate = paymentDate || new Date().toLocaleString();
+      item.split.proof.submittedAt = new Date();
+      touchedExpensesMap.set(item.expense._id.toString(), item.expense);
+    }
+
+    for (const exp of touchedExpensesMap.values()) {
+      await exp.save();
+    }
+
     // Notify Creditor
-    await Notification.create({
+    await notifyUser({
       userId: toUserId,
       title: 'Net Settlement Proof Submitted',
       message: `${req.user.name} submitted a one-shot payment proof of Rs ${currentNet} to settle ${coveredExpenses.length} shared expense(s). Please review and approve.`,
@@ -1364,7 +1375,8 @@ export const createSettlement = async (req, res) => {
         groupId: groupId || null,
         amount: currentNet,
       },
-    }).catch((e) => console.error('Notification error:', e.message));
+      push: true,
+    });
 
     // Notify Debtor
     await Notification.create({
@@ -1422,11 +1434,17 @@ export const verifySettlement = async (req, res) => {
     }
 
     // Idempotent: approving an already Verified settlement returns 200 without duplicating anything
-    if (settlement.status === 'Verified') {
+    if (settlement.status === 'Verified' && action === 'APPROVE') {
       return res.status(200).json({
         message: 'Settlement is already verified.',
         settlement,
         status: 'Verified',
+      });
+    }
+
+    if (settlement.status !== 'UnderReview') {
+      return res.status(409).json({
+        error: `Settlement cannot be verified in current status '${settlement.status}'.`,
       });
     }
 
@@ -1514,7 +1532,7 @@ export const verifySettlement = async (req, res) => {
       }
 
       // Notify Debtor
-      await Notification.create({
+      await notifyUser({
         userId: settlement.fromUser,
         title: 'Settlement Approved & Cleared',
         message: `Your payment of Rs ${settlement.amount} to ${req.user.name} was approved! All ${settlement.coveredExpenses.length} shared expenses are now settled.`,
@@ -1524,7 +1542,8 @@ export const verifySettlement = async (req, res) => {
           groupId: settlement.groupId || null,
           amount: settlement.amount,
         },
-      }).catch((e) => console.error('Notification error:', e.message));
+        push: true,
+      });
 
       // Notify Creditor
       await Notification.create({
@@ -1572,7 +1591,7 @@ export const verifySettlement = async (req, res) => {
       await settlement.save();
 
       // Notify Debtor of rejection
-      await Notification.create({
+      await notifyUser({
         userId: settlement.fromUser,
         title: 'Settlement Proof Rejected',
         message: `Your payment proof of Rs ${settlement.amount} was rejected by ${req.user.name}. Reason: "${reason || 'Invalid TID/screenshot'}". Please re-submit.`,
@@ -1583,7 +1602,8 @@ export const verifySettlement = async (req, res) => {
           amount: settlement.amount,
           reason,
         },
-      }).catch((e) => console.error('Notification error:', e.message));
+        push: true,
+      });
 
       return res.json({
         message: 'Settlement proof rejected. Debtor has been notified to re-submit.',
@@ -1624,12 +1644,71 @@ export const sendNudgeReminder = async (req, res) => {
       return res.status(400).json({ error: 'Debtor ID is required.' });
     }
 
-    await Notification.create({
+    if (typeof amount !== 'number' || isNaN(amount) || amount <= 0) {
+      return res.status(400).json({ error: 'Valid numeric amount greater than zero is required.' });
+    }
+
+    if (groupName !== undefined && groupName !== null) {
+      if (typeof groupName !== 'string' || groupName.length > 60) {
+        return res.status(400).json({ error: 'Group name must be a string of at most 60 characters.' });
+      }
+    }
+
+    // Require that req.user is the creditor of a real outstanding net balance with debtorId (recompute)
+    const expenses = await SplitExpense.find({
+      $or: [
+        { paidBy: req.user._id, 'splits.user': debtorId },
+        { paidBy: debtorId, 'splits.user': req.user._id },
+      ],
+    });
+
+    let debtorOwesPaisa = 0;
+    let userOwesPaisa = 0;
+
+    for (const exp of expenses) {
+      for (const s of exp.splits) {
+        if (s.status === 'Verified') continue;
+        const sUserId = s.user?.toString();
+        const paidBy = exp.paidBy?.toString();
+        const sAmountPaisa = Math.round(Number(s.amount || 0) * 100);
+
+        if (paidBy === req.user._id.toString() && sUserId === debtorId.toString()) {
+          debtorOwesPaisa += sAmountPaisa;
+        } else if (paidBy === debtorId.toString() && sUserId === req.user._id.toString()) {
+          userOwesPaisa += sAmountPaisa;
+        }
+      }
+    }
+
+    const netPaisa = debtorOwesPaisa - userOwesPaisa;
+    const currentNet = Math.round(netPaisa) / 100;
+    if (currentNet <= 0) {
+      return res.status(400).json({
+        error: 'No outstanding net balance owed by this debtor to you.',
+      });
+    }
+
+    // Allow at most one nudge per creditor+debtor per 24 hours (return 429)
+    const twentyFourHoursAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
+    const recentNudge = await Notification.findOne({
+      userId: debtorId,
+      'metadata.creditorId': req.user._id,
+      createdAt: { $gte: twentyFourHoursAgo },
+    });
+
+    if (recentNudge) {
+      return res.status(429).json({
+        error: 'A reminder has already been sent to this roommate in the last 24 hours.',
+      });
+    }
+
+    await notifyUser({
       userId: debtorId,
       title: 'Friendly Balance Reminder',
       message: `Hey! Just a polite reminder from ${req.user.name} for your pending shared balance of Rs ${amount} (${groupName || 'SplitVault'}). You can easily settle it via One-Shot Net Payment.`,
       type: 'info',
       metadata: { creditorId: req.user._id, amount },
+      push: true,
     });
 
     res.json({ success: true, message: 'Friendly reminder sent to roommate!' });

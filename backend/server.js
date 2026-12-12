@@ -58,6 +58,9 @@ import {
   markAllNotificationsAsRead,
   deleteNotification,
   clearAllNotifications,
+  registerDeviceToken,
+  unregisterDeviceToken,
+  updateNotificationPreferences,
 } from './controllers/notificationController.js';
 import { protect } from './middleware/authMiddleware.js';
 
@@ -186,6 +189,9 @@ app.post(['/splitvault/scan-receipt', '/api/splitvault/scan-receipt'], protect, 
 // Notification Routes (Protected)
 app.post(['/notifications', '/api/notifications'], protect, createNotification);
 app.get(['/notifications', '/api/notifications'], protect, getNotifications);
+app.post(['/notifications/device-token', '/api/notifications/device-token'], protect, registerDeviceToken);
+app.delete(['/notifications/device-token', '/api/notifications/device-token'], protect, unregisterDeviceToken);
+app.put(['/notifications/preferences', '/api/notifications/preferences'], protect, updateNotificationPreferences);
 app.put(['/notifications/read-all', '/api/notifications/read-all'], protect, markAllNotificationsAsRead);
 app.put(['/notifications/:id/read', '/api/notifications/:id/read'], protect, markNotificationAsRead);
 app.delete(['/notifications/:id', '/api/notifications/:id'], protect, deleteNotification);
