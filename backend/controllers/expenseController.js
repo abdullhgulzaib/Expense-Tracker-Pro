@@ -45,15 +45,26 @@ const getExpenseById = async (req, res) => {
 // Update an expense by ID (only if belonging to logged-in user)
 const updateExpense = async (req, res) => {
   try {
+    const existing = await Expense.findOne({
+      _id: req.params.id,
+      userId: req.user._id,
+    }).lean();
+
+    if (!existing) {
+      return res.status(404).json({ error: 'Expense not found' });
+    }
+    if (existing.splitExpenseId) {
+      return res.status(403).json({
+        error: 'This entry belongs to a group expense and is managed in SplitVault.',
+      });
+    }
+
     const expense = await Expense.findOneAndUpdate(
       { _id: req.params.id, userId: req.user._id },
       req.body,
       { new: true }
     ).lean();
 
-    if (!expense) {
-      return res.status(404).json({ error: 'Expense not found' });
-    }
     res.json(expense);
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -63,14 +74,25 @@ const updateExpense = async (req, res) => {
 // Delete an expense by ID (only if belonging to logged-in user)
 const delExpense = async (req, res) => {
   try {
+    const existing = await Expense.findOne({
+      _id: req.params.id,
+      userId: req.user._id,
+    }).lean();
+
+    if (!existing) {
+      return res.status(404).json({ error: 'Expense not found' });
+    }
+    if (existing.splitExpenseId) {
+      return res.status(403).json({
+        error: 'This entry belongs to a group expense and is managed in SplitVault.',
+      });
+    }
+
     const expense = await Expense.findOneAndDelete({
       _id: req.params.id,
       userId: req.user._id,
     }).lean();
 
-    if (!expense) {
-      return res.status(404).json({ error: 'Expense not found' });
-    }
     res.json({ message: 'Expense deleted', expense });
   } catch (error) {
     res.status(500).json({ error: error.message });

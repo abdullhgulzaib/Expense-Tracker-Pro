@@ -138,6 +138,7 @@ export const ALL_EXPENSE_STATUSES = [
 
 export const ALL_SPLIT_STATUSES = [
   "Unpaid",
+  "PartiallyPaid",
   "UnderReview",
   "Verified",
   "Rejected",
@@ -410,6 +411,11 @@ const SplitExpenseSchema = new mongoose.Schema(
           required: true,
           min: 0,
         },
+        paidAmount: {
+          type: Number,
+          default: 0,
+          min: 0,
+        },
         percentage: {
           type: Number,
           default: 0,
@@ -616,6 +622,14 @@ export const SettlementSchema = new mongoose.Schema(
       required: true,
       min: 0,
     },
+    isPartial: {
+      type: Boolean,
+      default: false,
+    },
+    remainingAfter: {
+      type: Number,
+      default: 0,
+    },
     coveredExpenses: [
       {
         expenseId: {
@@ -642,6 +656,14 @@ export const SettlementSchema = new mongoose.Schema(
         shareAmount: {
           type: Number,
           default: 0,
+        },
+        allocatedAmount: {
+          type: Number,
+          default: 0,
+        },
+        previousStatus: {
+          type: String,
+          default: "Unpaid",
         },
       },
     ],

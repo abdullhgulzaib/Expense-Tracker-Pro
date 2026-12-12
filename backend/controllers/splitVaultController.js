@@ -31,10 +31,12 @@ const mapPaymentMethod = (pm) => {
   return match || 'Other';
 };
 
+const toPaisa = (val) => Math.round((Number(val) || 0) * 100);
+const fromPaisa = (paisa) => Math.round(paisa) / 100;
+
 /**
- * Helper to compute pairwise net balances across expenses with itemized breakdown
- * If User B owes User A 150, and User A owes User B 100,
- * the netted result is: User B owes User A 50 (and User A owes User B 0).
+ * Helper to compute pairwise net balances across expenses with itemized breakdown.
+ * Uses remaining (amount - paidAmount) in integer paisa for every non-Verified split.
  */
 export const computePairwiseNetSettlements = (
   expensesList = [],
@@ -42,7 +44,9 @@ export const computePairwiseNetSettlements = (
   activeSettlements = [],
   userProfiles = new Map()
 ) => {
-  const directDebts = new Map();
+  const directDebtsPaisa = new Map();
+  const directOriginalPaisa = new Map();
+  const directPaidPaisa = new Map();
   const directBreakdownMap = new Map();
   const userNameMap = new Map();
 
@@ -70,10 +74,14 @@ export const computePairwiseNetSettlements = (
         }
 
         if (s.status !== 'Verified') {
-          const amt = Number(s.amount) || 0;
-          if (amt > 0) {
+          const amtPaisa = toPaisa(s.amount);
+          const paidPaisa = toPaisa(s.paidAmount || 0);
+          const remPaisa = amtPaisa - paidPaisa;
+          if (remPaisa > 0) {
             const pairKey = `${debtorId}->${creditorId}`;
-            directDebts.set(pairKey, (directDebts.get(pairKey) || 0) + amt);
+            directDebtsPaisa.set(pairKey, (directDebtsPaisa.get(pairKey) || 0) + remPaisa);
+            directOriginalPaisa.set(pairKey, (directOriginalPaisa.get(pairKey) || 0) + amtPaisa);
+            directPaidPaisa.set(pairKey, (directPaidPaisa.get(pairKey) || 0) + paidPaisa);
 
             if (!directBreakdownMap.has(pairKey)) {
               directBreakdownMap.set(pairKey, []);
@@ -83,7 +91,9 @@ export const computePairwiseNetSettlements = (
               title: exp.title,
               date: exp.date,
               category: exp.category,
-              amount: amt,
+              amount: fromPaisa(amtPaisa),
+              paidAmount: fromPaisa(paidPaisa),
+              remaining: fromPaisa(remPaisa),
               status: s.status,
             });
           }
@@ -95,72 +105,55 @@ export const computePairwiseNetSettlements = (
   const netSettlements = [];
   const allUserIds = Array.from(userNameMap.keys());
 
+  const pushNetEntry = (debtorId, creditorId, netPaisa) => {
+    const pairKey = `${debtorId}->${creditorId}`;
+    const breakdown = directBreakdownMap.get(pairKey) || [];
+    const pendingSettlement = activeSettlements.find(
+      (s) =>
+        s.fromUser?.toString() === debtorId &&
+        s.toUser?.toString() === creditorId &&
+        s.status === 'UnderReview'
+    );
+    const recipientProfile = userProfiles.get(creditorId) || {};
+    const debtorProfile = userProfiles.get(debtorId) || {};
+
+    netSettlements.push({
+      fromUserId: debtorId,
+      fromUser: userNameMap.get(debtorId) || 'Roommate',
+      fromUserPhone: debtorProfile.phone || '',
+      toUserId: creditorId,
+      toUser: userNameMap.get(creditorId) || 'Roommate',
+      amount: fromPaisa(netPaisa),
+      originalAmount: fromPaisa(directOriginalPaisa.get(pairKey) || 0),
+      paidSoFar: fromPaisa(directPaidPaisa.get(pairKey) || 0),
+      breakdown,
+      hasPendingSettlement: !!pendingSettlement,
+      pendingSettlementId: pendingSettlement?._id || null,
+      pendingSettlementAmount: pendingSettlement?.amount || null,
+      recipientPaymentDetails: {
+        phone: recipientProfile.phone || '',
+        easypaisa: recipientProfile.paymentDetails?.easypaisa || recipientProfile.phone || '',
+        jazzcash: recipientProfile.paymentDetails?.jazzcash || recipientProfile.phone || '',
+        bankName: recipientProfile.paymentDetails?.bankName || '',
+        accountNumber: recipientProfile.paymentDetails?.accountNumber || '',
+      },
+    });
+  };
+
   for (let i = 0; i < allUserIds.length; i++) {
     for (let j = i + 1; j < allUserIds.length; j++) {
       const u1 = allUserIds[i];
       const u2 = allUserIds[j];
 
-      const u1OwesU2 = directDebts.get(`${u1}->${u2}`) || 0;
-      const u2OwesU1 = directDebts.get(`${u2}->${u1}`) || 0;
+      const u1OwesU2Paisa = directDebtsPaisa.get(`${u1}->${u2}`) || 0;
+      const u2OwesU1Paisa = directDebtsPaisa.get(`${u2}->${u1}`) || 0;
 
-      const net = u1OwesU2 - u2OwesU1;
+      const netPaisa = u1OwesU2Paisa - u2OwesU1Paisa;
 
-      if (net > 0) {
-        // u1 owes u2
-        const breakdown = directBreakdownMap.get(`${u1}->${u2}`) || [];
-        const pendingSettlement = activeSettlements.find(
-          (s) => s.fromUser?.toString() === u1 && s.toUser?.toString() === u2 && s.status === 'UnderReview'
-        );
-        const recipientProfile = userProfiles.get(u2) || {};
-        const debtorProfile = userProfiles.get(u1) || {};
-
-        netSettlements.push({
-          fromUserId: u1,
-          fromUser: userNameMap.get(u1) || 'Roommate',
-          fromUserPhone: debtorProfile.phone || '',
-          toUserId: u2,
-          toUser: userNameMap.get(u2) || 'Roommate',
-          amount: Math.round(net * 100) / 100,
-          breakdown,
-          hasPendingSettlement: !!pendingSettlement,
-          pendingSettlementId: pendingSettlement?._id || null,
-          pendingSettlementAmount: pendingSettlement?.amount || null,
-          recipientPaymentDetails: {
-            phone: recipientProfile.phone || '',
-            easypaisa: recipientProfile.paymentDetails?.easypaisa || recipientProfile.phone || '',
-            jazzcash: recipientProfile.paymentDetails?.jazzcash || recipientProfile.phone || '',
-            bankName: recipientProfile.paymentDetails?.bankName || '',
-            accountNumber: recipientProfile.paymentDetails?.accountNumber || '',
-          },
-        });
-      } else if (net < 0) {
-        // u2 owes u1
-        const breakdown = directBreakdownMap.get(`${u2}->${u1}`) || [];
-        const pendingSettlement = activeSettlements.find(
-          (s) => s.fromUser?.toString() === u2 && s.toUser?.toString() === u1 && s.status === 'UnderReview'
-        );
-        const recipientProfile = userProfiles.get(u1) || {};
-        const debtorProfile = userProfiles.get(u2) || {};
-
-        netSettlements.push({
-          fromUserId: u2,
-          fromUser: userNameMap.get(u2) || 'Roommate',
-          fromUserPhone: debtorProfile.phone || '',
-          toUserId: u1,
-          toUser: userNameMap.get(u1) || 'Roommate',
-          amount: Math.round(Math.abs(net) * 100) / 100,
-          breakdown,
-          hasPendingSettlement: !!pendingSettlement,
-          pendingSettlementId: pendingSettlement?._id || null,
-          pendingSettlementAmount: pendingSettlement?.amount || null,
-          recipientPaymentDetails: {
-            phone: recipientProfile.phone || '',
-            easypaisa: recipientProfile.paymentDetails?.easypaisa || recipientProfile.phone || '',
-            jazzcash: recipientProfile.paymentDetails?.jazzcash || recipientProfile.phone || '',
-            bankName: recipientProfile.paymentDetails?.bankName || '',
-            accountNumber: recipientProfile.paymentDetails?.accountNumber || '',
-          },
-        });
+      if (netPaisa > 0) {
+        pushNetEntry(u1, u2, netPaisa);
+      } else if (netPaisa < 0) {
+        pushNetEntry(u2, u1, Math.abs(netPaisa));
       }
     }
   }
@@ -732,13 +725,60 @@ export const createSplitExpense = async (req, res) => {
     if (!title || !title.trim()) {
       return res.status(400).json({ error: 'Expense title is required' });
     }
-    const numAmount = Number(totalAmount);
-    if (!numAmount || numAmount <= 0) {
-      return res.status(400).json({ error: 'Valid total amount is required' });
-    }
 
     if (!Array.isArray(participants) || participants.length === 0) {
       return res.status(400).json({ error: 'At least one participant is required' });
+    }
+
+    const callerIdStr = req.user._id.toString();
+    const isCallerParticipant = (p) =>
+      Boolean(
+        p?.isCurrentUser ||
+        p?.userId?.toString() === callerIdStr ||
+        p?.user?.toString() === callerIdStr
+      );
+
+    const nonPayers = participants.filter((p) => !isCallerParticipant(p));
+    if (nonPayers.length === 0) {
+      return res.status(400).json({ error: 'At least one other member must owe a share.' });
+    }
+
+    let sumPaisa = 0;
+    for (const p of participants) {
+      const amt = Number(p?.amount);
+      if (!isCallerParticipant(p)) {
+        if (!Number.isFinite(amt) || amt <= 0) {
+          const label = (p?.name || 'participant').toString().trim() || 'participant';
+          return res.status(400).json({
+            error: `Amount for ${label} must be greater than 0.`,
+          });
+        }
+      } else if (!Number.isFinite(amt) || amt < 0) {
+        return res.status(400).json({ error: 'Payer share amount must be a valid non-negative number.' });
+      }
+      sumPaisa += Math.round(amt * 100);
+    }
+
+    let numAmount;
+    const rawTotalMissingOrZero =
+      totalAmount === undefined ||
+      totalAmount === null ||
+      totalAmount === '' ||
+      Number(totalAmount) === 0;
+
+    if (splitType === 'Custom' && rawTotalMissingOrZero) {
+      numAmount = sumPaisa / 100;
+    } else {
+      numAmount = Number(totalAmount);
+    }
+
+    if (!Number.isFinite(numAmount) || numAmount <= 0) {
+      return res.status(400).json({ error: 'Valid total amount is required' });
+    }
+
+    const totalPaisa = Math.round(numAmount * 100);
+    if (Math.abs(sumPaisa - totalPaisa) > 2) {
+      return res.status(400).json({ error: 'Shares must add up to the total.' });
     }
 
     let group = null;
@@ -871,6 +911,12 @@ export const submitPaymentProof = async (req, res) => {
 
     if (split.status === 'Verified') {
       return res.status(400).json({ error: 'This payment has already been verified and settled.' });
+    }
+
+    if (Number(split.paidAmount || 0) > 0 || split.status === 'PartiallyPaid') {
+      return res.status(409).json({
+        error: 'Use Settle Balance for partial payments.',
+      });
     }
 
     // Validate: transactionId non-empty OR imageUrl present (400 otherwise)
@@ -1116,6 +1162,21 @@ export const deleteSplitExpense = async (req, res) => {
       });
     }
 
+    // Block deletion once any non-payer share has payment activity
+    const blockedStatuses = new Set(['Verified', 'UnderReview', 'PartiallyPaid']);
+    const hasPayments =
+      Array.isArray(expense.splits) &&
+      expense.splits.some((split) => {
+        if (split.user?.toString() === expense.paidBy.toString()) return false;
+        return blockedStatuses.has(split.status) || Number(split.paidAmount || 0) > 0;
+      });
+
+    if (hasPayments) {
+      return res.status(409).json({
+        error: 'This expense already has payments and cannot be deleted.',
+      });
+    }
+
     // Remove associated auto-logged personal expenses (both payer share and debtor payments)
     await Expense.deleteMany({
       $or: [
@@ -1237,6 +1298,11 @@ export const createSettlement = async (req, res) => {
         exp.splits.forEach((s) => {
           if (s.status === 'Verified') return;
 
+          const amountPaisa = toPaisa(s.amount);
+          const paidPaisa = toPaisa(s.paidAmount || 0);
+          const remainingPaisa = amountPaisa - paidPaisa;
+          if (remainingPaisa <= 0) return;
+
           // Forward split: debtor (req.user) owes creditor (toUserId) for expense paid by creditor
           if (
             exp.paidBy?.toString() === toUserId.toString() &&
@@ -1249,7 +1315,9 @@ export const createSettlement = async (req, res) => {
               splitUserId: s.user,
               direction: 'forward',
               title: exp.title,
-              amount: Number(s.amount) || 0,
+              amountPaisa,
+              remainingPaisa,
+              dateMs: new Date(exp.date || exp.createdAt || 0).getTime(),
             });
           }
 
@@ -1265,37 +1333,51 @@ export const createSettlement = async (req, res) => {
               splitUserId: s.user,
               direction: 'reverse',
               title: exp.title,
-              amount: Number(s.amount) || 0,
+              amountPaisa,
+              remainingPaisa,
+              dateMs: new Date(exp.date || exp.createdAt || 0).getTime(),
             });
           }
         });
       }
     });
 
-    const forwardPaisa = forwardSplits.reduce(
-      (sum, item) => sum + Math.round(item.amount * 100),
-      0
-    );
-    const reversePaisa = reverseSplits.reduce(
-      (sum, item) => sum + Math.round(item.amount * 100),
-      0
-    );
+    // Allocate oldest forward expenses first
+    forwardSplits.sort((a, b) => a.dateMs - b.dateMs);
+
+    const forwardPaisa = forwardSplits.reduce((sum, item) => sum + item.remainingPaisa, 0);
+    const reversePaisa = reverseSplits.reduce((sum, item) => sum + item.remainingPaisa, 0);
     const netPaisa = forwardPaisa - reversePaisa;
-    const currentNet = Math.round(netPaisa) / 100;
+    const currentNet = fromPaisa(netPaisa);
 
     if (netPaisa <= 0) {
       return res.status(409).json({ error: 'Nothing to settle' });
     }
 
-    if (amount !== undefined && amount !== null) {
+    let payPaisa = netPaisa;
+    if (amount !== undefined && amount !== null && amount !== '') {
       const clientAmount = Number(amount);
-      if (Math.abs(clientAmount - currentNet) > 0.01) {
+      if (!Number.isFinite(clientAmount) || clientAmount <= 0) {
+        return res.status(400).json({ error: 'Payment amount must be a valid number greater than 0.' });
+      }
+      payPaisa = toPaisa(clientAmount);
+      if (payPaisa <= 0) {
+        return res.status(400).json({ error: 'Payment amount must be greater than 0.' });
+      }
+      if (payPaisa > netPaisa + 1) {
         return res.status(409).json({
           error: 'Balance changed',
           currentNet,
         });
       }
+      if (Math.abs(payPaisa - netPaisa) <= 1) {
+        payPaisa = netPaisa;
+      }
     }
+
+    const payAmount = fromPaisa(payPaisa);
+    const isPartial = payPaisa < netPaisa;
+    const remainingAfter = fromPaisa(Math.max(0, netPaisa - payPaisa));
 
     let groupName = '';
     if (groupId) {
@@ -1303,28 +1385,45 @@ export const createSettlement = async (req, res) => {
       if (grp) groupName = grp.name;
     }
 
-    // Store in coveredExpenses every forward and reverse split
+    // Allocate payPaisa across oldest forward splits first
     const coveredExpenses = [];
-    forwardSplits.forEach((item) => {
+    const allocatedForwardItems = [];
+    let leftToAllocatePaisa = payPaisa;
+
+    for (const item of forwardSplits) {
+      if (leftToAllocatePaisa <= 0) break;
+      const allocPaisa = Math.min(leftToAllocatePaisa, item.remainingPaisa);
+      if (allocPaisa <= 0) continue;
+
+      leftToAllocatePaisa -= allocPaisa;
+      allocatedForwardItems.push(item);
       coveredExpenses.push({
         expenseId: item.expenseId,
         splitUserId: item.splitUserId,
         direction: 'forward',
         title: item.title,
-        amount: item.amount,
-        shareAmount: item.amount,
+        amount: fromPaisa(item.amountPaisa),
+        shareAmount: fromPaisa(item.remainingPaisa),
+        allocatedAmount: fromPaisa(allocPaisa),
+        previousStatus: item.split.status || 'Unpaid',
       });
-    });
-    reverseSplits.forEach((item) => {
-      coveredExpenses.push({
-        expenseId: item.expenseId,
-        splitUserId: item.splitUserId,
-        direction: 'reverse',
-        title: item.title,
-        amount: item.amount,
-        shareAmount: item.amount,
+    }
+
+    // For a full net settlement, also record offsetting reverse splits (status left unchanged until approval)
+    if (!isPartial) {
+      reverseSplits.forEach((item) => {
+        coveredExpenses.push({
+          expenseId: item.expenseId,
+          splitUserId: item.splitUserId,
+          direction: 'reverse',
+          title: item.title,
+          amount: fromPaisa(item.amountPaisa),
+          shareAmount: fromPaisa(item.remainingPaisa),
+          allocatedAmount: 0,
+          previousStatus: item.split.status || 'Unpaid',
+        });
       });
-    });
+    }
 
     // 1. Create Settlement first with proof (imageUrl stored only on Settlement)
     const settlement = await Settlement.create({
@@ -1334,7 +1433,9 @@ export const createSettlement = async (req, res) => {
       toUserName: recipient.name,
       groupId: groupId || null,
       groupName,
-      amount: currentNet,
+      amount: payAmount,
+      isPartial,
+      remainingAfter,
       coveredExpenses,
       proof: {
         method,
@@ -1347,9 +1448,9 @@ export const createSettlement = async (req, res) => {
       status: 'UnderReview',
     });
 
-    // 2. Mark forward splits UnderReview with proof (without imageUrl on individual splits); leave reverse splits unchanged
+    // 2. Mark ONLY allocated forward splits UnderReview while pending; leave reverse splits unchanged
     const touchedExpensesMap = new Map();
-    for (const item of forwardSplits) {
+    for (const item of allocatedForwardItems) {
       item.split.status = 'UnderReview';
       if (!item.split.proof) item.split.proof = {};
       item.split.proof.method = method;
@@ -1364,35 +1465,41 @@ export const createSettlement = async (req, res) => {
       await exp.save();
     }
 
-    // Notify Creditor
+    // Notify Creditor (in-app + FCM push)
     await notifyUser({
       userId: toUserId,
       title: 'Net Settlement Proof Submitted',
-      message: `${req.user.name} submitted a one-shot payment proof of Rs ${currentNet} to settle ${coveredExpenses.length} shared expense(s). Please review and approve.`,
+      message: `${req.user.name} wants to pay Rs ${payAmount} of Rs ${currentNet} (Rs ${remainingAfter} left after this). Please review and approve.`,
       type: 'info',
       metadata: {
         settlementId: settlement._id,
         groupId: groupId || null,
-        amount: currentNet,
+        amount: payAmount,
+        isPartial,
+        remainingAfter,
       },
       push: true,
     });
 
-    // Notify Debtor
+    // Notify Debtor (in-app only)
     await Notification.create({
       userId: req.user._id,
       title: 'Settlement Submitted',
-      message: `Your payment proof of Rs ${currentNet} to ${recipient.name} is now pending approval.`,
+      message: `Your payment proof of Rs ${payAmount} to ${recipient.name} is now pending approval (Rs ${remainingAfter} left after this).`,
       type: 'info',
       metadata: {
         settlementId: settlement._id,
         groupId: groupId || null,
-        amount: currentNet,
+        amount: payAmount,
+        isPartial,
+        remainingAfter,
       },
     }).catch((e) => console.error('Notification error:', e.message));
 
     res.status(201).json({
-      message: 'One-shot settlement proof submitted successfully!',
+      message: isPartial
+        ? 'Partial settlement proof submitted successfully!'
+        : 'One-shot settlement proof submitted successfully!',
       settlement,
     });
   } catch (error) {
@@ -1454,54 +1561,130 @@ export const verifySettlement = async (req, res) => {
       settlement.proof.verifiedAt = new Date();
       settlement.proof.verifiedBy = req.user._id;
 
-      // In one operation, mark every split in coveredExpenses (forward and reverse) Verified
       const touchedExpensesMap = new Map();
       const newlyVerifiedSplits = [];
+      const seenVerifiedKeys = new Set();
 
+      const markSplitVerified = (exp, split) => {
+        split.paidAmount = Number(split.amount) || 0;
+        split.status = 'Verified';
+        if (!split.proof) split.proof = {};
+        split.proof.verifiedAt = new Date();
+        split.proof.verifiedBy = req.user._id;
+        touchedExpensesMap.set(exp._id.toString(), exp);
+
+        const key = `${exp._id}:${split.user}`;
+        if (!seenVerifiedKeys.has(key)) {
+          seenVerifiedKeys.add(key);
+          newlyVerifiedSplits.push({
+            splitOwnerId: split.user,
+            amount: Number(split.amount),
+            expense: exp,
+          });
+        }
+      };
+
+      // 1. Apply each forward allocation to its split's paidAmount
       if (Array.isArray(settlement.coveredExpenses)) {
         for (const item of settlement.coveredExpenses) {
+          if (item.direction !== 'forward') continue;
           let exp = touchedExpensesMap.get(item.expenseId.toString());
           if (!exp) {
             exp = await SplitExpense.findById(item.expenseId);
             if (exp) touchedExpensesMap.set(exp._id.toString(), exp);
           }
+          if (!exp) continue;
 
-          if (exp) {
-            const split = exp.splits.find(
-              (s) =>
-                (item.splitUserId && s.user?.toString() === item.splitUserId.toString()) ||
-                (item.direction === 'forward' && s.user?.toString() === settlement.fromUser.toString()) ||
-                (item.direction === 'reverse' && s.user?.toString() === settlement.toUser.toString())
-            );
+          const split = exp.splits.find(
+            (s) =>
+              (item.splitUserId && s.user?.toString() === item.splitUserId.toString()) ||
+              s.user?.toString() === settlement.fromUser.toString()
+          );
+          if (!split || split.status === 'Verified') continue;
 
-            if (split) {
-              split.status = 'Verified';
-              if (!split.proof) split.proof = {};
-              split.proof.verifiedAt = new Date();
-              split.proof.verifiedBy = req.user._id;
+          const amountPaisa = toPaisa(split.amount);
+          const prevPaidPaisa = toPaisa(split.paidAmount || 0);
+          const allocPaisa =
+            Number(item.allocatedAmount) > 0
+              ? toPaisa(item.allocatedAmount)
+              : Math.max(0, amountPaisa - prevPaidPaisa);
+          const newPaidPaisa = Math.min(amountPaisa, prevPaidPaisa + allocPaisa);
+          const remainingRupees = (amountPaisa - newPaidPaisa) / 100;
 
-              newlyVerifiedSplits.push({
-                splitOwnerId: split.user,
-                amount: Number(split.amount),
-                expense: exp,
-              });
-            }
+          if (remainingRupees <= 0.004) {
+            markSplitVerified(exp, split);
+          } else {
+            split.paidAmount = fromPaisa(newPaidPaisa);
+            split.status = 'PartiallyPaid';
+            touchedExpensesMap.set(exp._id.toString(), exp);
           }
         }
       }
 
+      // Persist updated paidAmounts before recomputing pair net
       for (const exp of touchedExpensesMap.values()) {
         exp.isFullySettled = exp.splits.every((s) => s.status === 'Verified');
         await exp.save();
       }
 
+      // 2. Recompute pair's net in scope; if net is 0 (within 0.005), close all remaining splits in both directions
+      const pairQuery = {
+        $or: [
+          { paidBy: settlement.toUser, 'splits.user': settlement.fromUser },
+          { paidBy: settlement.fromUser, 'splits.user': settlement.toUser },
+        ],
+      };
+      if (settlement.groupId) {
+        pairQuery.groupId = settlement.groupId;
+      }
+
+      const pairExpenses = await SplitExpense.find(pairQuery);
+      let openForwardPaisa = 0;
+      let openReversePaisa = 0;
+      const openPairSplits = [];
+
+      for (const exp of pairExpenses) {
+        const expRef = touchedExpensesMap.get(exp._id.toString()) || exp;
+        if (!Array.isArray(expRef.splits)) continue;
+
+        for (const s of expRef.splits) {
+          if (s.status === 'Verified') continue;
+          const remPaisa = Math.max(0, toPaisa(s.amount) - toPaisa(s.paidAmount || 0));
+          if (remPaisa <= 0) continue;
+
+          const paidByStr = expRef.paidBy?.toString();
+          const splitUserStr = s.user?.toString();
+          const fromStr = settlement.fromUser.toString();
+          const toStr = settlement.toUser.toString();
+
+          if (paidByStr === toStr && splitUserStr === fromStr) {
+            openForwardPaisa += remPaisa;
+            openPairSplits.push({ exp: expRef, split: s });
+          } else if (paidByStr === fromStr && splitUserStr === toStr) {
+            openReversePaisa += remPaisa;
+            openPairSplits.push({ exp: expRef, split: s });
+          }
+        }
+      }
+
+      const recomputedNetRupees = (openForwardPaisa - openReversePaisa) / 100;
+      let finalRemaining = Math.max(0, fromPaisa(openForwardPaisa - openReversePaisa));
+
+      if (Math.abs(recomputedNetRupees) <= 0.005 || recomputedNetRupees <= 0) {
+        for (const { exp, split } of openPairSplits) {
+          markSplitVerified(exp, split);
+        }
+        finalRemaining = 0;
+        for (const exp of touchedExpensesMap.values()) {
+          exp.isFullySettled = exp.splits.every((s) => s.status === 'Verified');
+          await exp.save();
+        }
+      }
+
+      settlement.remainingAfter = finalRemaining;
       await settlement.save();
 
-      // Task 3: Create personal expense records per the 1250 rule:
-      // one personal expense per newly verified split owner:
-      // userId = split owner, amount = split amount, title = "<expense title> (My Share)",
-      // groupId, splitExpenseId, status: 'Completed'.
-      // Idempotency: Before creating, check there is no existing personal expense with same userId + splitExpenseId.
+      // 3. Create personal expense shares ONLY for splits that became Verified in this approval (idempotent)
       for (const item of newlyVerifiedSplits) {
         try {
           if (!item.splitOwnerId) continue;
@@ -1531,44 +1714,53 @@ export const verifySettlement = async (req, res) => {
         }
       }
 
-      // Notify Debtor
+      // Notify Debtor (in-app + FCM push) with remaining balance
       await notifyUser({
         userId: settlement.fromUser,
         title: 'Settlement Approved & Cleared',
-        message: `Your payment of Rs ${settlement.amount} to ${req.user.name} was approved! All ${settlement.coveredExpenses.length} shared expenses are now settled.`,
+        message:
+          finalRemaining > 0
+            ? `Your payment of Rs ${settlement.amount} to ${req.user.name} was approved! Remaining balance: Rs ${finalRemaining}.`
+            : `Your payment of Rs ${settlement.amount} to ${req.user.name} was approved! Remaining balance: Rs 0. All shared expenses are now settled.`,
         type: 'success',
         metadata: {
           settlementId: settlement._id,
           groupId: settlement.groupId || null,
           amount: settlement.amount,
+          remainingAfter: finalRemaining,
         },
         push: true,
       });
 
-      // Notify Creditor
+      // Notify Creditor (in-app only)
       await Notification.create({
         userId: req.user._id,
         title: 'Settlement Cleared',
-        message: `You verified and approved ${settlement.fromUserName}'s settlement of Rs ${settlement.amount}.`,
+        message: `You verified and approved ${settlement.fromUserName}'s payment of Rs ${settlement.amount} (Rs ${finalRemaining} remaining).`,
         type: 'success',
         metadata: {
           settlementId: settlement._id,
           groupId: settlement.groupId || null,
           amount: settlement.amount,
+          remainingAfter: finalRemaining,
         },
       }).catch((e) => console.error('Notification error:', e.message));
 
       return res.json({
-        message: 'Settlement approved! All covered shared expenses have been marked as settled.',
+        message:
+          finalRemaining > 0
+            ? `Partial payment approved! Rs ${finalRemaining} remaining.`
+            : 'Settlement approved! All covered shared expenses have been marked as settled.',
         settlement,
         status: 'Verified',
+        remainingAfter: finalRemaining,
       });
     } else if (action === 'REJECT') {
       settlement.status = 'Rejected';
       if (!settlement.proof) settlement.proof = {};
       settlement.proof.rejectionReason = reason || 'Payment slip not recognized or transaction not received.';
 
-      // Revert forward splits back to Unpaid; reverse splits untouched
+      // Restore each allocated forward split to its previousStatus (paidAmount untouched)
       if (Array.isArray(settlement.coveredExpenses)) {
         for (const item of settlement.coveredExpenses) {
           if (item.direction === 'forward') {
@@ -1580,7 +1772,9 @@ export const verifySettlement = async (req, res) => {
                   s.user?.toString() === settlement.fromUser.toString()
               );
               if (split && split.status === 'UnderReview') {
-                split.status = 'Unpaid';
+                split.status =
+                  item.previousStatus ||
+                  (Number(split.paidAmount || 0) > 0 ? 'PartiallyPaid' : 'Unpaid');
               }
               await exp.save();
             }
