@@ -3,7 +3,7 @@
 import assert from 'assert';
 import { SplitExpense, Expense, Notification } from './models.js';
 import { deleteSplitExpense } from './controllers/splitVaultController.js';
-import { delExpense, updateExpense } from './controllers/expenseController.js';
+import { delExpense, updateExpense, createExpense } from './controllers/expenseController.js';
 
 const CREATOR = '650000000000000000000001';
 const OTHER = '650000000000000000000002';
@@ -121,28 +121,47 @@ r = await call(deleteSplitExpense, uCreator, { id: 'sp3' });
 assert.equal(r.code, 200);
 assert.equal(splitStore.length, 0);
 
-// 4. Personal expense with splitExpenseId: delete and update -> 403
+// 4. createExpense strips client temp id / syncStatus so Mongoose never throws BSON CastError
+let createdPayload = null;
+Expense.create = async (doc) => {
+  createdPayload = doc;
+  return { _id: '650000000000000000000099', ...doc };
+};
+r = await call(createExpense, uCreator, {}, {
+  id: 'exp_1797113195596',
+  title: 'test',
+  amount: 200,
+  category: 'Food',
+  date: '2026-12-13T00:00:00.000Z',
+  paymentMethod: 'Cash',
+  syncStatus: 'pending',
+});
+assert.equal(r.code, 201);
+assert.equal(createdPayload.id, undefined);
+assert.equal(createdPayload._id, undefined);
+assert.equal(createdPayload.syncStatus, undefined);
+
+// 5. Invalid/temp ObjectId on delExpense returns 404 (not 500 CastError)
+r = await call(delExpense, uCreator, { id: 'exp_1797113195596' });
+assert.equal(r.code, 404);
+
+// 6. Personal expenses (including group-share entries) can be updated and deleted by their owner -> 200
+const P_SHARE = '650000000000000000000011';
+const P_PLAIN = '650000000000000000000012';
 personalStore = [
-  { _id: 'p_locked', userId: CREATOR, title: 'Dinner (My Share)', amount: 500, splitExpenseId: 'sp1' },
-  { _id: 'p_plain', userId: CREATOR, title: 'Tea', amount: 80, splitExpenseId: null },
+  { _id: P_SHARE, userId: CREATOR, title: 'Dinner (My Share)', amount: 500, splitExpenseId: 'sp1' },
+  { _id: P_PLAIN, userId: CREATOR, title: 'Tea', amount: 80, splitExpenseId: null },
 ];
-r = await call(delExpense, uCreator, { id: 'p_locked' });
-assert.equal(r.code, 403);
-assert.equal(r.body.error, 'This entry belongs to a group expense and is managed in SplitVault.');
-assert.equal(personalStore.length, 2);
-
-r = await call(updateExpense, uCreator, { id: 'p_locked' }, { amount: 999 });
-assert.equal(r.code, 403);
-assert.equal(r.body.error, 'This entry belongs to a group expense and is managed in SplitVault.');
-assert.equal(personalStore[0].amount, 500);
-
-// 5. Ordinary personal expense without splitExpenseId: update and delete still work -> 200
-r = await call(updateExpense, uCreator, { id: 'p_plain' }, { amount: 90 });
+r = await call(updateExpense, uCreator, { id: P_SHARE }, { id: P_SHARE, amount: 450 });
 assert.equal(r.code, 200);
-assert.equal(r.body.amount, 90);
+assert.equal(r.body.amount, 450);
 
-r = await call(delExpense, uCreator, { id: 'p_plain' });
+r = await call(delExpense, uCreator, { id: P_SHARE });
 assert.equal(r.code, 200);
 assert.equal(personalStore.length, 1);
 
-console.log('PASS: all creator-only and locked-entry controller tests passed');
+r = await call(delExpense, uCreator, { id: P_PLAIN });
+assert.equal(r.code, 200);
+assert.equal(personalStore.length, 0);
+
+console.log('PASS: all creator-only and personal-expense controller tests passed');
